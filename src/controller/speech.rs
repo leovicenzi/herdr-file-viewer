@@ -8,6 +8,49 @@ impl Controller {
         self.speech.set_backend(backend, speed);
     }
 
+    /// Reader launch: read the opened file as soon as its preview settles, and quit when the
+    /// reading is stopped.
+    /// The reader shows only the document: the tree is hidden (as with `z`) from the first frame,
+    /// so the text is laid out once at its full width.
+    pub fn apply_reader_launch(&mut self, on: bool) {
+        self.read_on_open = on;
+        self.quit_on_stop = on;
+        if on {
+            self.zoomed = true;
+            self.focus = Focus::Content;
+        }
+    }
+
+    /// Fires the reader launch's `t` once the active preview has been laid out and unchanged for
+    /// a moment, so a window still being sized (each resize reflows and stops reading) doesn't
+    /// cut it off. True when it fired.
+    pub(super) fn start_reading_on_open(&mut self) -> bool {
+        const SETTLE: Duration = Duration::from_millis(400);
+        let settled = self.active_document().is_some()
+            && self.latest_seq == self.applied_seq
+            && self.active_interaction.viewport_height > 0;
+        if !self.read_on_open || !settled {
+            self.read_settle = None;
+            return false;
+        }
+        match self.read_settle {
+            Some((seq, since)) if seq == self.applied_seq => {
+                if since.elapsed() < SETTLE {
+                    return false;
+                }
+            }
+            _ => {
+                self.read_settle = Some((self.applied_seq, Instant::now()));
+                return false;
+            }
+        }
+        self.read_on_open = false;
+        self.read_settle = None;
+        self.action_notice = None; // the "Opened …" notice says nothing a reader needs
+        self.toggle_speech();
+        true
+    }
+
     pub fn speech(&self) -> &ReadAloud {
         &self.speech
     }
@@ -23,6 +66,12 @@ impl Controller {
             ReadingAction::TogglePause => self.toggle_speech(),
             ReadingAction::Stop => {
                 self.speech.stop();
+                if self.quit_on_stop {
+                    return Effects {
+                        quit: true,
+                        ..Default::default()
+                    };
+                }
                 Effects::redraw()
             }
             ReadingAction::Faster => {

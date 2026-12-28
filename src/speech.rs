@@ -298,6 +298,11 @@ impl ReadAloud {
         matches!(self.phase, Phase::Loading | Phase::Speaking | Phase::Paused)
     }
 
+    /// Loading or speaking, not paused.
+    pub fn playing(&self) -> bool {
+        matches!(self.phase, Phase::Loading | Phase::Speaking)
+    }
+
     pub fn toggle_pause(&mut self) {
         if !self.active() {
             return;

@@ -238,6 +238,10 @@ pub fn run(open_flag: Option<String>) -> io::Result<()> {
             Box::new(crate::speech::CommandSpeech::new(tts_argv)),
             eff.tts_speed,
         );
+        // Reader launch: read the `--open` file aloud right away; Esc/q then quits.
+        if std::env::var_os("HERDR_FILE_VIEWER_READ").is_some_and(|v| !v.is_empty() && v != "0") {
+            controller.apply_reader_launch(true);
+        }
     }
 
     let mut terminal = ratatui::try_init()?;
