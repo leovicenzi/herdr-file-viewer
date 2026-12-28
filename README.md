@@ -8,8 +8,7 @@
 
 > [!NOTE]
 > **This is a fork of [smarzban/herdr-file-viewer](https://github.com/smarzban/herdr-file-viewer)**
-> that adds **local read-aloud**: press `t` to hear the preview in English, Portuguese, Spanish,
-> French, or Italian, offline (Kokoro TTS on Apple Silicon or Linux), with word highlighting and a
+> that adds **local read-aloud**: press `t` to hear the preview in English or Portuguese, offline (Kokoro TTS on Apple Silicon or Linux), with word highlighting and a
 > media-player reading mode. See [docs/read-aloud.md](docs/read-aloud.md). Everything else follows
 > upstream. This fork publishes no prebuilt binaries, so installing it builds from source and needs
 > Rust 1.96+.

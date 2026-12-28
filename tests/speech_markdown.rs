@@ -52,8 +52,10 @@ fn raw_markdown_keeps_paragraphs_headings_lists_tables_code_and_hard_breaks_sepa
             "The first sentence continues here.",
             "- A list item continues here.",
             "- Another item.",
-            "| Name | Value |",
-            "| One | Two |",
+            "Name",
+            "Value",
+            "One",
+            "Two",
             "```rust",
             "let a = 1;",
             "let b = 2;",
@@ -93,8 +95,10 @@ fn rendered_headings_and_tables_are_not_joined_into_prose() {
         [
             "Title",
             "A paragraph with a soft line break.",
-            "│ Name │ Value │",
-            "│ One │ Two │"
+            "Name",
+            "Value",
+            "One",
+            "Two"
         ]
     );
 }
@@ -167,10 +171,8 @@ fn mixed_language_documents_switch_voice_per_block() {
         "- Pressione t\n\n",
         "```\nherdr plugin install\n```\n\n",
         "Ok.\n\n",
-        "## Uso\n\n",
-        "Para usar el plugin, ejecuta el comando de abajo y reinicia herdr.\n\n",
-        "Pour installer le plugin, lancez la commande ci-dessous et redémarrez herdr.\n\n",
-        "Per installare il plugin, esegui il comando qui sotto e riavvia herdr.",
+        "## Plugin\n\n",
+        "To use the plugin, open a file and press t to hear it read aloud.",
     ));
     let result = markdown_chunks(&input, 0, &[]);
     assert_eq!(
@@ -193,18 +195,10 @@ fn mixed_language_documents_switch_voice_per_block() {
             ("herdr plugin install", SpeechLang::En),
             ("Ok.", SpeechLang::Pt),
             // ... and an ambiguous heading looks ahead to its section.
-            ("## Uso", SpeechLang::Es),
+            ("## Plugin", SpeechLang::En),
             (
-                "Para usar el plugin, ejecuta el comando de abajo y reinicia herdr.",
-                SpeechLang::Es
-            ),
-            (
-                "Pour installer le plugin, lancez la commande ci-dessous et redémarrez herdr.",
-                SpeechLang::Fr
-            ),
-            (
-                "Per installare il plugin, esegui il comando qui sotto e riavvia herdr.",
-                SpeechLang::It
+                "To use the plugin, open a file and press t to hear it read aloud.",
+                SpeechLang::En
             ),
         ]
     );
@@ -404,4 +398,63 @@ fn long_joined_paragraphs_stay_bounded_and_every_mapping_remains_byte_exact() {
             );
         }
     }
+}
+
+#[test]
+fn rendered_tables_are_read_row_by_row_cell_by_cell() {
+    // Glow's layout: a header rule, no rules between rows, and a wrapped cell continuing on
+    // lines whose first column is blank.
+    let input = lines(concat!(
+        "  Term            │ What changed\n",
+        " ─────────────────┼──────────────────────────────\n",
+        "  Dementias       │ One category turned out to be\n",
+        "                  │ several diseases.\n",
+        "  Autism spectrum │ Boundaries were not reliable,\n",
+        "                  │ so a spectrum replaced them.\n",
+        "  Short           │ Yes\n",
+        "\n",
+        "After the table."
+    ));
+    let result = markdown_chunks(&input, 0, &[]);
+    assert_eq!(
+        spoken(&result),
+        [
+            "Term",
+            "What changed",
+            "Dementias",
+            "One category turned out to be several diseases.",
+            "Autism spectrum",
+            "Boundaries were not reliable, so a spectrum replaced them.",
+            "Short",
+            "Yes",
+            "After the table.",
+        ]
+    );
+    // A wrapped cell keeps an exact map to both of its screen pieces.
+    let cell = &result[3];
+    assert_eq!(cell.parts.len(), 2);
+    assert_eq!(
+        cell.ranges(0, cell.text.len())
+            .iter()
+            .map(|r| r.line)
+            .collect::<Vec<_>>(),
+        [2, 3]
+    );
+    let line2 = input[2].spans[0].content.as_ref();
+    let r = &cell.ranges(0, 3)[0];
+    assert_eq!(&line2[r.start..r.end], "One");
+    // The whole table is one paragraph for ↑/↓; the text after it is the next.
+    assert!(result[..8].iter().all(|c| c.block == result[0].block));
+    assert_ne!(result[8].block, result[0].block);
+}
+
+#[test]
+fn source_tables_and_quotes() {
+    let input = lines("| a | b |\n|---|:--|\n| one | two |\n\nAfter.");
+    let result = markdown_source_chunks(&input, 0, &[]);
+    assert_eq!(spoken(&result), ["a", "b", "one", "two", "After."]);
+    // A lone leading bar is a quote, not a one-column table.
+    let quote = lines("│ A quoted line\n│ that continues.");
+    let quoted = markdown_chunks(&quote, 0, &[]);
+    assert!(quoted.iter().all(|c| c.text.starts_with('│')), "{:?}", spoken(&quoted));
 }

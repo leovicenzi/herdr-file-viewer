@@ -10,7 +10,7 @@ case "$(uname -s)/$(uname -m)" in
         command -v uv >/dev/null || { echo 'Install uv first: brew install uv' >&2; exit 1; }
         command -v ffmpeg >/dev/null || { echo 'Install FFmpeg first: brew install ffmpeg' >&2; exit 1; }
         uv venv --python 3.11 --allow-existing "$ROOT/.venv-tts"
-        uv pip install --python "$PY" 'mlx-audio==0.6.1' 'misaki[en]==0.9.4' "$SPACY_EN"
+        uv pip install --python "$PY" 'mlx-audio==0.6.1' 'misaki[en]==0.9.4' 'wordfreq==3.1.1' "$SPACY_EN"
         ;;
     Linux/x86_64)
         command -v uv >/dev/null || { echo 'Install uv first (https://docs.astral.sh/uv/)' >&2; exit 1; }
@@ -19,7 +19,7 @@ case "$(uname -s)/$(uname -m)" in
         INDEX="https://download.pytorch.org/whl/${TTS_TORCH_INDEX:-cu130}"
         uv venv --python 3.12 --allow-existing "$ROOT/.venv-tts"
         uv pip install --python "$PY" --index-url "$INDEX" 'torch==2.14.1'
-        uv pip install --python "$PY" 'kokoro==0.9.4' 'misaki[en]==0.9.4' \
+        uv pip install --python "$PY" 'kokoro==0.9.4' 'misaki[en]==0.9.4' 'wordfreq==3.1.1' \
             'sounddevice==0.5.6' "$SPACY_EN"
         ;;
     *)
@@ -39,5 +39,5 @@ for lang, text in [('en', 'Local reading is ready.'), ('pt', 'A leitura local es
     for result in voices.pipeline(lang)(text, voice=read_aloud.voice_for(lang)):
         assert result.audio is not None and len(result.audio) > 0
 backend = 'MLX' if read_aloud.use_mlx() else f'PyTorch/{getattr(voices.model, "device", "?")}'
-print(f'Kokoro ({backend}) ready in English, Portuguese, Spanish, French and Italian. Playback is offline; press t in the viewer.')
+print(f'Kokoro ({backend}) ready in English and Portuguese. Playback is offline; press t in the viewer.')
 PY

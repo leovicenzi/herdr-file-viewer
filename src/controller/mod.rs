@@ -1049,6 +1049,13 @@ pub struct Controller {
     key_load_outcome: crate::input::KeyLoadOutcome,
     /// Session-only local audio and displayed-text highlighting, with an injected backend.
     speech: crate::speech::ReadAloud,
+    /// Reader launch (`HERDR_FILE_VIEWER_READ`): start reading once the opened file's preview
+    /// settles. Cleared when it fires; re-armed when a resize reflow interrupts the reading.
+    read_on_open: bool,
+    /// The settled render seq the pending reader start is waiting on, and since when.
+    read_settle: Option<(u64, Instant)>,
+    /// Reader launch: stopping reading (Esc/q) also quits, closing the reader's pane or window.
+    quit_on_stop: bool,
 }
 
 impl Controller {
@@ -1192,6 +1199,9 @@ impl Controller {
             bindings: crate::input::default_bindings(),
             key_load_outcome: crate::input::KeyLoadOutcome::default(),
             speech: crate::speech::ReadAloud::default(),
+            read_on_open: false,
+            read_settle: None,
+            quit_on_stop: false,
         };
         // Bound the tree's ancestor `.gitignore` search at this repo's own boundary rather than
         // letting it climb into an unrelated enclosing directory/repository (see
@@ -3659,6 +3669,12 @@ impl Controller {
     /// applies the result by `seq` and, seeing it flagged in `reflow_seq`, keeps the scroll and
     /// recomputes an active search.
     fn dispatch_reflow(&mut self, path: PathBuf, mode: ViewMode) {
+        // A reader keeps reading through a resize (the window settling into place, or the user
+        // resizing it): pick up again from the visible text once the reflow lands.
+        if self.quit_on_stop && self.speech.playing() {
+            self.read_on_open = true;
+            self.read_settle = None;
+        }
         self.speech.stop(); // Displayed-text coordinates change on Markdown reflow.
         self.latest_seq += 1;
         let seq = self.latest_seq;
@@ -3982,6 +3998,7 @@ impl Controller {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+        applied |= self.start_reading_on_open();
         applied.then(Effects::redraw)
     }
 

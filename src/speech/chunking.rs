@@ -299,6 +299,108 @@ fn fence(text: &str) -> Option<(u8, usize)> {
     (count >= 3).then_some((marker, count))
 }
 
+/// Column separators: the renderer's box-drawing bars, or source Markdown's pipes.
+fn is_separator(c: char, source_pipes: bool) -> bool {
+    c == '│' || c == '┃' || (source_pipes && c == '|')
+}
+
+/// A table border or header rule (`──┼──`, `|---|:--|`): no text, only rule characters.
+fn table_rule(text: &str) -> bool {
+    let t = text.trim();
+    !t.is_empty()
+        && t.chars().any(|c| matches!(c, '─' | '━' | '-' | '═'))
+        && t.chars().all(|c| {
+            matches!(
+                c,
+                '─' | '━' | '═' | '-' | ':' | '+' | '|' | '│' | '┃' | '┼' | '╋' | '├' | '┤' | '┬'
+                    | '┴' | '┌' | '┐' | '└' | '┘' | '╪' | '╫' | ' '
+            )
+        })
+}
+
+/// Byte ranges of a table line's cells in `plain`, trimmed (an empty cell is `(i, i)`), in
+/// column order.
+fn table_cells(plain: &str, from: usize) -> Vec<(usize, usize)> {
+    let body = &plain[from..];
+    let source_pipes = !body.contains('│') && !body.contains('┃');
+    let mut cells = Vec::new();
+    let mut start = 0;
+    for (i, c) in body.char_indices() {
+        if is_separator(c, source_pipes) {
+            cells.push((start, i));
+            start = i + c.len_utf8();
+        }
+    }
+    cells.push((start, body.len()));
+    // Outer bars (`│ a │ b │`) open and close the row, so the space outside them is not a
+    // cell. They come in pairs: a line with only a leading bar is a wrapped cell's
+    // continuation, whose blank first column must stay.
+    let bar = |c: char| is_separator(c, source_pipes);
+    if body.trim_start().starts_with(bar) && body.trim_end().ends_with(bar) && cells.len() > 2 {
+        cells.remove(0);
+        cells.pop();
+    }
+    cells
+        .into_iter()
+        .map(|(a, b)| {
+            let cell = &body[a..b];
+            let lead = cell.len() - cell.trim_start().len();
+            let a = a + lead;
+            (from + a, from + a + cell.trim().len())
+        })
+        .collect()
+}
+
+/// One table being collected: its rows, each a list of display lines with their cells.
+#[derive(Default)]
+struct Table {
+    anchor: usize,
+    rows: Vec<Vec<(usize, Vec<(usize, usize)>)>>,
+    row_closed: bool,
+}
+
+impl Table {
+    /// A new row starts at a rule or when the first column has text; a line whose first
+    /// column is blank continues the row above (a cell that wrapped onto more lines).
+    fn push(&mut self, line: usize, cells: Vec<(usize, usize)>) {
+        let first_filled = cells.first().is_some_and(|&(a, b)| a < b);
+        if self.rows.is_empty() || self.row_closed || first_filled {
+            self.rows.push(Vec::new());
+            self.row_closed = false;
+        }
+        self.rows.last_mut().expect("row pushed above").push((line, cells));
+    }
+
+    /// Read row by row, cell by cell: each cell is its own phrase, its wrapped pieces joined,
+    /// and the whole table one block (one paragraph for ↑/↓, one language).
+    fn flush(
+        &mut self,
+        lines: &[String],
+        block: &mut Block,
+        result: &mut Vec<SpeechChunk>,
+        bytes: &mut usize,
+        max_bytes: usize,
+        max_chunks: usize,
+    ) {
+        for row in self.rows.drain(..) {
+            let columns = row.iter().map(|(_, cells)| cells.len()).max().unwrap_or(0);
+            for column in 0..columns {
+                for (line, cells) in &row {
+                    if let Some(&(a, b)) = cells.get(column)
+                        && a < b
+                    {
+                        block.anchor = self.anchor;
+                        block.kind = BlockKind::Prose;
+                        block.append(&lines[*line][a..b], *line, a);
+                    }
+                }
+                block.flush(result, bytes, max_bytes, max_chunks);
+            }
+        }
+        self.row_closed = false;
+    }
+}
+
 fn build(
     lines: &[Line<'_>],
     first: usize,
@@ -315,8 +417,14 @@ fn build(
     let mut previous_quote = false;
     let mut buffered = 0;
     let mut plain_block = None;
+    // Rendered tables are read cell by cell, not line by line across the columns.
+    let plains: Vec<String> = lines
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+        .collect();
+    let mut table: Option<Table> = None;
     for (line, styled) in lines.iter().enumerate() {
-        let plain: String = styled.spans.iter().map(|s| s.content.as_ref()).collect();
+        let plain = plains[line].clone();
         let gutter = plain
             .char_indices()
             .nth(gutters.get(line).copied().unwrap_or(0))
@@ -345,6 +453,39 @@ fn build(
         }
         if bytes + buffered >= max_bytes || result.len() >= max_chunks {
             break;
+        }
+        // A table line has text before its first bar, two bars, or follows another table
+        // line (a wrapped cell's continuation starts blank). A lone leading bar is a quote.
+        let bars = trimmed.chars().filter(|&c| c == '│' || c == '┃').count();
+        let table_line = markdown
+            && !in_code
+            && ((bars > 0
+                && (table.is_some()
+                    || bars >= 2
+                    || !trimmed.starts_with(['│', '┃'])))
+                || (source && trimmed.matches('|').count() >= 2));
+        if markdown && !in_code && table.is_some() && table_rule(trimmed) {
+            if let Some(t) = table.as_mut() {
+                t.row_closed = true;
+            }
+            continue;
+        }
+        if table_line && trimmed.chars().any(char::is_alphanumeric) {
+            if table.is_none() {
+                block.flush(&mut result, &mut bytes, max_bytes, max_chunks);
+                buffered = 0;
+                table = Some(Table {
+                    anchor: line,
+                    ..Table::default()
+                });
+            }
+            if let Some(t) = table.as_mut() {
+                t.push(line, table_cells(&plain, gutter));
+            }
+            continue;
+        }
+        if let Some(mut t) = table.take() {
+            t.flush(&plains, &mut block, &mut result, &mut bytes, max_bytes, max_chunks);
         }
         if trimmed.is_empty() || !trimmed.chars().any(char::is_alphanumeric) {
             block.flush(&mut result, &mut bytes, max_bytes, max_chunks);
@@ -415,6 +556,9 @@ fn build(
             block.flush(&mut result, &mut bytes, max_bytes, max_chunks);
             buffered = 0;
         }
+    }
+    if let Some(mut t) = table.take() {
+        t.flush(&plains, &mut block, &mut result, &mut bytes, max_bytes, max_chunks);
     }
     block.flush(&mut result, &mut bytes, max_bytes, max_chunks);
     language::assign(&mut result);
