@@ -1,8 +1,8 @@
 # Local read-aloud
 
 This optional feature reads the **displayed text**, locally, using the Apache-2.0
-[Kokoro 82M](https://huggingface.co/hexgrad/Kokoro-82M) model, in **English, Brazilian
-Portuguese, Spanish, French, and Italian** (see [Languages](#languages)). Kokoro is much lighter than
+[Kokoro 82M](https://huggingface.co/hexgrad/Kokoro-82M) model, in **English and Brazilian
+Portuguese** (see [Languages](#languages)). Kokoro is much lighter than
 voice-cloning/conversational models.
 The bundled helper picks its inference backend by platform:
 
@@ -17,23 +17,28 @@ highlighting behaves identically.
 ## Languages
 
 The language is detected automatically, **per block** (paragraph, heading, list item,
-table or code row), so a document can mix sections in any of these languages:
+table or code row), so a document can mix sections in either language:
 
 | Language | Voice | Phonemizer |
 | --- | --- | --- |
 | English | `af_heart` | Misaki |
-| Brazilian Portuguese | `pf_dora` | espeak-ng |
-| Spanish | `ef_dora` | espeak-ng |
-| French | `ff_siwis` | espeak-ng |
-| Italian | `if_sara` | espeak-ng |
+| Brazilian Portuguese | `pf_dora` | espeak-ng, with Misaki for English terms |
 
-- A block of six or more words is classified by its text
-  ([whatlang](https://github.com/greyblake/whatlang-rs), limited to these five languages).
-- A shorter block switches language only on a letter unique to one of them (`ã õ`
-  Portuguese, `ñ ¿ ¡` Spanish, `œ î ï û ë ÿ` French, `ì ò` Italian; shared letters such
-  as `ç` or `à` decide nothing). Otherwise it inherits: a heading takes the language of
+- A block is judged by its **words**: each one counts for the language that uses it more,
+  from a table of the most common English and Portuguese words
+  (`assets/speech-lang-freq.tsv`, built from [wordfreq](https://github.com/rspeer/wordfreq) by
+  `scripts/gen-lang-freq.py`), and an accented letter English doesn't use (`ã ç é ô`…) counts
+  for Portuguese. Links are ignored. Words used alike in both ("a", "plugin") count for neither.
+- Letter-pattern detection ([whatlang](https://github.com/greyblake/whatlang-rs)) misreads
+  short technical English as Portuguese, so it only decides a block of six or more words the
+  word count left open, and only when it is sure.
+- A block without clear evidence inherits: a heading takes the language of
   the block after it (the section it introduces), anything else the block before it.
   The document's overall language is the fallback.
+- English terms inside Portuguese ("deploy", "pull request", `read_aloud.py`) are pronounced
+  in English, in the same voice: each word is judged by its spelling and by how common it is
+  in each language ([wordfreq](https://github.com/rspeer/wordfreq)), English words get
+  Misaki's phonemes, and the joined phonemes are spoken in one pass.
 - Code is read in English and does not change the language of the prose around it.
   In rendered Markdown, code is recognized by indentation or by two or more syntax
   colors; a short, single-color code block (e.g. a one-line shell command) looks like

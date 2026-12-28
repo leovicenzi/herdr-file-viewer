@@ -1,18 +1,82 @@
-//! Per-block spoken language for documents mixing English, Portuguese, Spanish, French
-//! and Italian.
+//! Per-block spoken language for documents mixing English and Portuguese.
 //!
-//! Short text is unreliable to classify, so a block only switches language on its own
-//! when it is long enough or carries an unambiguous letter; otherwise it inherits from
-//! its neighbours (a heading from the block it introduces, anything else from the block
-//! before it). Code is read in English. Language never changes within a block.
+//! A block is judged by its words: each word is evidence for the language that uses it more
+//! (from a frequency table of both, `assets/speech-lang-freq.tsv`), and a Portuguese accent is
+//! strong evidence. Letter-pattern detection (whatlang) misreads short technical English as
+//! Portuguese ("Part 1: Vocabularies freeze a past consensus"), so it only breaks ties, and only
+//! when it is sure. A block without clear evidence inherits from its neighbours (a heading from
+//! the block it introduces, anything else from the block before it). Code is read in English.
+//! Language never changes within a block.
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use serde::Serialize;
 use whatlang::{Detector, Lang};
 
 use super::chunking::SpeechChunk;
 
-/// Below this many words a block is classified only by unambiguous letters.
+/// Below this many words whatlang is not consulted at all.
 const MIN_DETECT_WORDS: usize = 6;
+/// Summed word evidence a block needs to settle its own language (positive = English).
+const DECIDE: f32 = 2.0;
+/// One word can weigh at most this much, so a single rare word doesn't outvote a sentence.
+const WORD_CAP: f32 = 3.0;
+/// What an accented letter English doesn't use (ã, ç, é…) counts for at least.
+const ACCENT: f32 = 2.0;
+
+/// `word -> (English, Portuguese)` frequency on the Zipf scale; see scripts/gen-lang-freq.py.
+fn frequencies() -> &'static HashMap<&'static str, (f32, f32)> {
+    static TABLE: OnceLock<HashMap<&'static str, (f32, f32)>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        include_str!("../../assets/speech-lang-freq.tsv")
+            .lines()
+            .filter_map(|line| {
+                let mut f = line.split('\t');
+                let word = f.next()?;
+                let en = f.next()?.parse().ok()?;
+                let pt = f.next()?.parse().ok()?;
+                Some((word, (en, pt)))
+            })
+            .collect()
+    })
+}
+
+fn has_portuguese_accent(word: &str) -> bool {
+    word.chars().any(|c| "ãõçáéíóúâêôà".contains(c))
+}
+
+/// Summed evidence that `text` is English (positive) or Portuguese (negative). Links are left
+/// out: the words of an address ("downloads", "meeting") say nothing about the prose around it.
+fn evidence(text: &str) -> f32 {
+    let table = frequencies();
+    text.split_whitespace()
+        .filter(|token| !token.contains("://") && !token.starts_with("www."))
+        .flat_map(|token| token.split(|c: char| !(c.is_alphabetic() || c == '\'')))
+        .map(|w| w.trim_matches('\'').to_lowercase())
+        .filter(|w| w.chars().count() >= 2)
+        .map(|w| {
+            let score = table
+                .get(w.as_str())
+                .map_or(0.0, |&(en, pt)| (en - pt).clamp(-WORD_CAP, WORD_CAP));
+            if has_portuguese_accent(&w) {
+                score.min(-ACCENT)
+            } else {
+                score
+            }
+        })
+        .sum()
+}
+
+fn decide(evidence: f32) -> Option<SpeechLang> {
+    if evidence >= DECIDE {
+        Some(SpeechLang::En)
+    } else if evidence <= -DECIDE {
+        Some(SpeechLang::Pt)
+    } else {
+        None
+    }
+}
 /// Bound the document-wide sample, which only sets the default for undecided blocks.
 const DOCUMENT_SAMPLE_BYTES: usize = 16 * 1024;
 
@@ -22,9 +86,6 @@ pub enum SpeechLang {
     #[default]
     En,
     Pt,
-    Es,
-    Fr,
-    It,
 }
 
 impl SpeechLang {
@@ -32,9 +93,6 @@ impl SpeechLang {
         match self {
             SpeechLang::En => "EN",
             SpeechLang::Pt => "PT",
-            SpeechLang::Es => "ES",
-            SpeechLang::Fr => "FR",
-            SpeechLang::It => "IT",
         }
     }
 }
@@ -49,50 +107,34 @@ pub enum BlockKind {
 }
 
 fn detector() -> Detector {
-    Detector::with_allowlist(vec![Lang::Eng, Lang::Por, Lang::Spa, Lang::Fra, Lang::Ita])
+    Detector::with_allowlist(vec![Lang::Eng, Lang::Por])
 }
 
 fn from_whatlang(lang: Lang) -> SpeechLang {
     match lang {
         Lang::Por => SpeechLang::Pt,
-        Lang::Spa => SpeechLang::Es,
-        Lang::Fra => SpeechLang::Fr,
-        Lang::Ita => SpeechLang::It,
         _ => SpeechLang::En,
     }
 }
 
-/// Letters that occur in only one of the supported languages. Shared ones (`ç` is also
-/// French, `à`/`è` also Italian, `ù` also French) decide nothing.
-fn marker(text: &str) -> Option<SpeechLang> {
-    let mut found = None;
-    for c in text.chars().flat_map(char::to_lowercase) {
-        let lang = match c {
-            'ã' | 'õ' => SpeechLang::Pt,
-            'ñ' | '¿' | '¡' => SpeechLang::Es,
-            'œ' | 'î' | 'ï' | 'û' | 'ë' | 'ÿ' => SpeechLang::Fr,
-            'ì' | 'ò' => SpeechLang::It,
-            _ => continue,
-        };
-        match found {
-            None => found = Some(lang),
-            Some(other) if other != lang => return None,
-            _ => {}
-        }
-    }
-    found
-}
-
-/// The block's own language, or `None` when it is too short and unmarked to tell.
-pub fn classify(text: &str) -> Option<SpeechLang> {
+/// whatlang's answer, only when it is sure of it.
+fn reliable_detection(text: &str) -> Option<SpeechLang> {
     let words = text
         .split_whitespace()
         .filter(|w| w.chars().any(char::is_alphabetic))
         .count();
-    if words >= MIN_DETECT_WORDS {
-        return detector().detect_lang(text).map(from_whatlang);
+    if words < MIN_DETECT_WORDS {
+        return None;
     }
-    marker(text)
+    detector()
+        .detect(text)
+        .filter(whatlang::Info::is_reliable)
+        .map(|info| from_whatlang(info.lang()))
+}
+
+/// The block's own language, or `None` when its words don't settle it.
+pub fn classify(text: &str) -> Option<SpeechLang> {
+    decide(evidence(text)).or_else(|| reliable_detection(text))
 }
 
 /// Assign `lang` to every chunk. Chunks of one block are contiguous and share `block`.
@@ -128,9 +170,7 @@ pub fn assign(chunks: &mut [SpeechChunk]) {
             sample.push(' ');
         }
     }
-    let document = detector()
-        .detect_lang(&sample)
-        .map_or(SpeechLang::En, from_whatlang);
+    let document = classify(&sample).unwrap_or(SpeechLang::En);
 
     // Code is English but must not drag the surrounding prose's language with it.
     let prose = |i: usize| kinds[i] != BlockKind::Code;
@@ -165,45 +205,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn long_text_uses_the_detector_and_short_text_needs_a_marker() {
-        let long = |s: &str| classify(s);
+    fn words_decide_english_and_portuguese() {
+        // Letter patterns read these as Portuguese; their words are plainly English.
         assert_eq!(
-            long("To install the plugin, run the command below and restart herdr."),
+            classify("Part 1: Vocabularies freeze a past consensus"),
             Some(SpeechLang::En)
         );
         assert_eq!(
-            long("Para instalar o plugin, rode o comando abaixo e reinicie o herdr."),
+            classify("Part 2: Mapping between vocabularies loses meaning"),
+            Some(SpeechLang::En)
+        );
+        assert_eq!(classify("Run the tests"), Some(SpeechLang::En));
+        assert_eq!(
+            classify("To install the plugin, run the command below and restart herdr."),
+            Some(SpeechLang::En)
+        );
+        assert_eq!(
+            classify("Para instalar o plugin, rode o comando abaixo e reinicie o herdr."),
             Some(SpeechLang::Pt)
         );
+        // Portuguese full of English terms stays Portuguese.
         assert_eq!(
-            long("Para instalar el plugin, ejecuta el comando de abajo y reinicia herdr."),
-            Some(SpeechLang::Es)
+            classify("Fiz o deploy do branch novo e abri um pull request com o feedback do review."),
+            Some(SpeechLang::Pt)
+        );
+        assert_eq!(classify("Pressione t para ler"), Some(SpeechLang::Pt));
+        assert_eq!(
+            classify("Fontes que consultei: https://fcds.med.miami.edu/downloads/annual-meetings/rules"),
+            Some(SpeechLang::Pt),
+            "a link's words are not evidence"
         );
         assert_eq!(classify("Instalação"), Some(SpeechLang::Pt));
-        assert_eq!(classify("¿Qué tal?"), Some(SpeechLang::Es));
-        assert_eq!(
-            long("Pour installer le plugin, lancez la commande ci-dessous et redémarrez herdr."),
-            Some(SpeechLang::Fr)
-        );
-        assert_eq!(
-            long("Per installare il plugin, esegui il comando qui sotto e riavvia herdr."),
-            Some(SpeechLang::It)
-        );
-        assert_eq!(
-            classify("Où est la fenêtre"),
-            None,
-            "ù and ê are shared, not French-only"
-        );
-        assert_eq!(classify("Mise à jour coûteuse"), Some(SpeechLang::Fr));
-        assert_eq!(classify("Però"), Some(SpeechLang::It));
-        assert_eq!(
-            classify("Ação e niño"),
-            None,
-            "conflicting markers decide nothing"
-        );
-        assert_eq!(classify("Façade"), None, "ç alone is French or Portuguese");
-        // Short and unmarked: undecided rather than a coin flip between pt and es.
-        assert_eq!(classify("Pressione t para ler"), None);
+        assert_eq!(classify("Próximo passo"), Some(SpeechLang::Pt));
+    }
+
+    #[test]
+    fn too_little_evidence_decides_nothing() {
         assert_eq!(classify("Ok."), None);
+        assert_eq!(classify("Plugin"), None);
+        assert_eq!(classify("herdr 1.18.0"), None);
     }
 }

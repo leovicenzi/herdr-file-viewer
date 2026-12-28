@@ -167,10 +167,8 @@ fn mixed_language_documents_switch_voice_per_block() {
         "- Pressione t\n\n",
         "```\nherdr plugin install\n```\n\n",
         "Ok.\n\n",
-        "## Uso\n\n",
-        "Para usar el plugin, ejecuta el comando de abajo y reinicia herdr.\n\n",
-        "Pour installer le plugin, lancez la commande ci-dessous et redémarrez herdr.\n\n",
-        "Per installare il plugin, esegui il comando qui sotto e riavvia herdr.",
+        "## Plugin\n\n",
+        "To use the plugin, open a file and press t to hear it read aloud.",
     ));
     let result = markdown_chunks(&input, 0, &[]);
     assert_eq!(
@@ -193,18 +191,10 @@ fn mixed_language_documents_switch_voice_per_block() {
             ("herdr plugin install", SpeechLang::En),
             ("Ok.", SpeechLang::Pt),
             // ... and an ambiguous heading looks ahead to its section.
-            ("## Uso", SpeechLang::Es),
+            ("## Plugin", SpeechLang::En),
             (
-                "Para usar el plugin, ejecuta el comando de abajo y reinicia herdr.",
-                SpeechLang::Es
-            ),
-            (
-                "Pour installer le plugin, lancez la commande ci-dessous et redémarrez herdr.",
-                SpeechLang::Fr
-            ),
-            (
-                "Per installare il plugin, esegui il comando qui sotto e riavvia herdr.",
-                SpeechLang::It
+                "To use the plugin, open a file and press t to hear it read aloud.",
+                SpeechLang::En
             ),
         ]
     );

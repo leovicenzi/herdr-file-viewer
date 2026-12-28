@@ -2,7 +2,7 @@
 
 ## Reading aloud
 
-Press `t` to read the visible active preview locally with Kokoro (MLX on Apple Silicon, PyTorch/CUDA on Linux), in English, Portuguese, Spanish, French, or Italian, detected per paragraph. Reading
+Press `t` to read the visible active preview locally with Kokoro (MLX on Apple Silicon, PyTorch/CUDA on Linux), in English or Portuguese, detected per paragraph. Reading
 enters a media-player **reading mode** until `Esc`: `Space` pauses/resumes, `←`/`→` move by
 phrase, `↑`/`↓` by paragraph, `=`/`-` change speed without changing pitch, and `Enter` reads
 from your selection or visible search match (otherwise from the viewport top). The current

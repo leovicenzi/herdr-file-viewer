@@ -26,8 +26,7 @@ PROTOCOL_OUT = sys.stdout
 MODEL = "mlx-community/Kokoro-82M-bf16"
 TORCH_MODEL = "hexgrad/Kokoro-82M"
 # Protocol language -> (Kokoro lang_code, voice). en uses Misaki; the others use espeak-ng.
-LANGUAGES = {"en": ("a", "af_heart"), "pt": ("p", "pf_dora"), "es": ("e", "ef_dora"),
-             "fr": ("f", "ff_siwis"), "it": ("i", "if_sara")}
+LANGUAGES = {"en": ("a", "af_heart"), "pt": ("p", "pf_dora")}
 SAMPLE_RATE = 24000
 MAX_REQUEST = 2 * 1024 * 1024
 MAX_TEXT_BYTES = 256 * 1024
@@ -203,8 +202,7 @@ def torch_device(torch):
 
 # espeak-ng reads the separator in 3.5 / 3,5 as punctuation (a sentence pause) and 1.000
 # digit by digit, so numbers are spelled out for it. Misaki already reads English numbers.
-NUMBER_WORDS = {"pt": ("ponto", "vírgula"), "es": ("punto", "coma"),
-                "fr": ("point", "virgule"), "it": ("punto", "virgola")}
+NUMBER_WORDS = {"pt": ("ponto", "vírgula")}
 GROUPED = re.compile(r"\b\d{1,3}(?:\.\d{3})+(?:,\d+)?\b")   # 1.000 / 1.000.000 / 1.000,50
 SEPARATED = re.compile(r"\b\d+(?:[.,]\d+)+\b")               # 3.5 / 3,5 / 1.18.0
 
@@ -239,6 +237,147 @@ def load_model():
     return KModel(repo_id=TORCH_MODEL).to(torch_device(torch)).eval()
 
 
+
+# ---------------------------------------------------------------- English words inside Portuguese
+
+# Loanwords as common in Portuguese text as in English, so frequency alone keeps them Portuguese,
+# though Brazilians say them the English way.
+LOANWORDS = {
+    "online", "offline", "email", "emails", "e-mail", "claude", "chrome", "home", "site", "sites",
+    "mouse", "office", "update", "updates", "upload", "template", "templates", "pipeline",
+    "pipelines", "status", "notebook", "notebooks", "software", "hardware", "cache", "kernel",
+    "release", "releases", "feature", "features", "merge", "commit", "commits", "issue", "issues",
+    "sprint", "daily", "deadline", "meeting", "insight", "insights", "prompt", "prompts", "token",
+    "tokens", "cluster", "clusters", "dataset", "datasets", "parser", "plugin", "plugins", "widget",
+    "widgets", "readme", "debug", "rebase", "frontend", "backend", "checkout", "workflow",
+    "workflows", "framework", "frameworks", "stack", "script", "scripts", "default",
+}
+# Portuguese words that look English to the rules below.
+PORTUGUESE = {"time", "times", "come", "data", "datas", "sole", "pare", "ideal", "total", "final",
+              "global", "real", "normal", "legal", "local", "mal", "sol", "gol", "ok", "rode", "rodo",
+              "linear", "dual", "fiscal", "animal", "hospital", "capital", "tumor", "doutor",
+              "pp", "min", "et", "al", "pt", "un", "cancer"}
+ACCENTED = re.compile(r"[áàâãéêíóôõúüç]", re.I)
+# Spellings Portuguese doesn't use. Strong: k/w/y, th/sh/ck/gh. Weak: a doubled consonant other
+# than rr/ss, or a final consonant other than r, s, l, z, m, x.
+STRONG = re.compile(r"[kwy]|th|sh|ck|gh", re.I)
+UNPORTUGUESE = re.compile(r"[kwy]|th|sh|ck|gh|([bcdfgklmnptvz])\1|[bcdfghjkpqtvn]$", re.I)
+IDENTIFIER = re.compile(r"[a-z][A-Z]|_|\w\.\w")  # camelCase, snake_case, file.ext
+MIXED_WORD = re.compile(r"[\w'’]+(?:[-.][\w'’]+)*")
+_zipf = None
+
+
+def zipf(word, lang):
+    """Word frequency (Zipf scale); 0 everywhere when wordfreq is not installed."""
+    global _zipf
+    if _zipf is None:
+        try:
+            from wordfreq import zipf_frequency
+            _zipf = zipf_frequency
+        except ImportError:
+            _zipf = lambda w, l: 0.0
+    return _zipf(word, lang)
+
+
+def is_english(word):
+    w = word.strip("'’-").lower()
+    if len(w) < 2 or any(c.isdigit() for c in w) or ACCENTED.search(w):
+        return False
+    if IDENTIFIER.search(word):
+        return True
+    if w in PORTUGUESE:
+        return False
+    if word.isupper() and len(word) <= 5:    # GPU, API, PR: letter names, in Portuguese
+        return False
+    if w in LOANWORDS:
+        return True
+    en, pt = zipf(w, "en"), zipf(w, "pt")
+    if pt >= 4.5 and en - pt < 1.5:          # a common Portuguese word too (come, time, link)
+        return bool(UNPORTUGUESE.search(w)) and en > pt
+    if en >= 2.5 and en - pt >= 0.8:         # clearly more English than Portuguese
+        return True
+    # Rare in both: English only when spelled like it (unknown names need a strong sign).
+    if en < pt:
+        return False
+    return bool(UNPORTUGUESE.search(w)) if en >= 2.0 else pt == 0 and bool(STRONG.search(w))
+
+
+def language_runs(text):
+    """[(is_english, text)]: consecutive words of one language, each with the spacing and
+    punctuation after it."""
+    out = []
+    matches = list(MIXED_WORD.finditer(text))
+    if not matches:
+        return [(False, text)]
+    for i, m in enumerate(matches):
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        piece = text[m.start():end]
+        en = is_english(m.group())
+        if out and out[-1][0] == en:
+            out[-1] = (en, out[-1][1] + piece)
+        else:
+            out.append((en, piece))
+    out[0] = (out[0][0], text[:matches[0].start()] + out[0][1])
+    return out
+
+
+class MixedG2P:
+    """Portuguese phonemizer that gives English words ("deploy", "pull request") English
+    phonemes, so one voice says both without switching. Same (phonemes, None) shape as misaki's
+    espeak G2P, so synthesis and per-word highlighting both use it."""
+    STAND_IN = "casa"
+
+    def __init__(self, portuguese):
+        self.portuguese = portuguese
+        self.english = None
+
+    def _english(self):
+        if self.english is None:
+            from misaki import en, espeak
+            try:
+                fallback = espeak.EspeakFallback(british=False)
+            except Exception:
+                fallback = None
+            self.english = en.G2P(trf=False, british=False, fallback=fallback, unk="")
+        return self.english
+
+    def _portuguese(self, piece, mid_clause):
+        # Read alone, a run that stops mid-clause ends stressed ("com o" would say the letter
+        # "ó"): give it a stand-in for the English word and drop the stand-in's phonemes.
+        if mid_clause:
+            ps = (self.portuguese(piece.rstrip() + " " + self.STAND_IN)[0] or "").rstrip()
+            head, _, last = ps.rpartition(" ")
+            if head and "k" in last:
+                return head
+        return self.portuguese(piece)[0] or ""
+
+    def __call__(self, text):
+        parts = language_runs(text)
+        if not any(en for en, _ in parts):
+            return self.portuguese(text)
+        out = []
+        for i, (en, piece) in enumerate(parts):
+            if not piece.strip():
+                continue
+            if en:
+                ps = self._english()(piece)[0] or ""
+            else:
+                mid = i + 1 < len(parts) and not re.search(r"[.,;:!?]\s*$", piece)
+                ps = self._portuguese(piece, mid)
+            if ps.strip():
+                out.append(ps.strip())
+        return " ".join(out), None
+
+
+def english_data_present():
+    from importlib.metadata import version, PackageNotFoundError
+    try:
+        version("en-core-web-sm")
+        return True
+    except PackageNotFoundError:
+        return False
+
+
 def load_pipeline(lang, model):
     lang_code = LANGUAGES[lang][0]
     if lang == "en":
@@ -250,10 +389,18 @@ def load_pipeline(lang, model):
             raise RuntimeError("English language data is missing; run scripts/setup-tts.sh")
     if use_mlx():
         from mlx_audio.tts.models.kokoro.pipeline import KokoroPipeline
-        return KokoroPipeline(lang_code=lang_code, model=model, repo_id=MODEL)
+        return mix_english(lang, KokoroPipeline(lang_code=lang_code, model=model, repo_id=MODEL))
     # Same misaki-based pipeline (graphemes + token timestamps), on PyTorch.
     from kokoro import KPipeline
-    return KPipeline(lang_code=lang_code, repo_id=TORCH_MODEL, model=model)
+    return mix_english(lang, KPipeline(lang_code=lang_code, repo_id=TORCH_MODEL, model=model))
+
+
+def mix_english(lang, pipeline):
+    """Portuguese text is full of English terms: phonemize those as English (needs the English
+    language data; without it Portuguese stays as espeak reads it)."""
+    if lang == "pt" and getattr(pipeline, "g2p", None) is not None and english_data_present():
+        pipeline.g2p = MixedG2P(pipeline.g2p)
+    return pipeline
 
 
 class Voices:
@@ -609,8 +756,11 @@ def main():
                                 import numpy as np
                                 import sounddevice as sd
                                 player = Player(np)
+                                # Each block must outlast one PipeWire graph cycle (up to 2048
+                                # frames at 48 kHz, ~43 ms, e.g. on Bluetooth) or the ALSA bridge
+                                # starves the stream: it plays slowly, or in silence.
                                 stream = sd.OutputStream(samplerate=SAMPLE_RATE, channels=1,
-                                    dtype="float32", blocksize=480, latency="low", callback=player.callback)
+                                    dtype="float32", blocksize=1200, latency="high", callback=player.callback)
                                 stream.start()
                             player.load(stretch(result.audio, control.speed, np), control.speed)
                             current = result

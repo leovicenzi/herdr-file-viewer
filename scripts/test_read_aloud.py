@@ -104,9 +104,6 @@ class ReadAloudTests(unittest.TestCase):
     def test_numbers_are_spelled_out_for_espeak_languages_only(self):
         self.assertEqual(tts.speakable_numbers('pt','versão 3.5 e 3,5'),'versão 3 ponto 5 e 3 vírgula 5')
         self.assertEqual(tts.speakable_numbers('pt','1.000 e 1.000.000 e 1.000,50'),'1000 e 1000000 e 1000 vírgula 50')
-        self.assertEqual(tts.speakable_numbers('es','release 1.18.0.'),'release 1 punto 18 punto 0.')
-        self.assertEqual(tts.speakable_numbers('fr','3,5 %'),'3 virgule 5 %')
-        self.assertEqual(tts.speakable_numbers('it','3.5'),'3 punto 5')
         self.assertEqual(tts.speakable_numbers('pt','Fim. Outra frase, 3 itens.'),'Fim. Outra frase, 3 itens.','prose punctuation untouched')
         self.assertEqual(tts.speakable_numbers('en','3.5 and 1,000'),'3.5 and 1,000','Misaki reads English numbers')
 
@@ -334,12 +331,12 @@ class NavigationTests(unittest.TestCase):
         def pipeline(text,voice,**kwargs):
             calls.append(voice)
             yield types.SimpleNamespace(audio=np.ones(480,dtype=np.float32),graphemes=text,tokens=[])
-        job=self.job();job['chunks']=[{'text':'Hello.','lang':l} for l in ('pt','es','fr','it')]+[{'text':'Hello.'}]
+        job=self.job();job['chunks']=[{'text':'Hello.','lang':l} for l in ('pt',)]+[{'text':'Hello.'}]
         tts.apply_command(control,job)
         control.results=tts.queue.Queue()  # nothing drains here; the real queue holds two
         with patch.dict(tts.os.environ,{},clear=True):
             tts.generate_job(control,control.jobs.get_nowait(),single(pipeline),np)
-        self.assertEqual(calls,['pf_dora','ef_dora','ff_siwis','if_sara','af_heart'])
+        self.assertEqual(calls,['pf_dora','af_heart'])
         self.assertIsNotNone(control.cache.get(10,4,('pt','Hello.')))
         self.assertIsNone(control.cache.get(10,4,('en','Hello.')),'other language, other audio')
 
@@ -399,6 +396,33 @@ class NavigationTests(unittest.TestCase):
         self.assertAlmostEqual(player.elapsed_in_phrase(100.0),1.02)
         self.assertEqual(player.position,480)
 
+
+
+class MixedLanguageTests(unittest.TestCase):
+    """English terms in Portuguese text get English phonemes, without loading misaki or espeak."""
+
+    def test_english_terms_are_found_and_portuguese_kept(self):
+        words = "Fiz o deploy do branch e o time aprovou o pull request do read_aloud.py na GPU".split()
+        english = [w for w in words if tts.is_english(w)]
+        self.assertEqual(english, ["deploy", "branch", "pull", "request", "read_aloud.py"])
+
+    def test_runs_group_words_with_their_spacing(self):
+        runs = tts.language_runs("Abri um pull request, depois o merge.")
+        self.assertEqual(runs, [(False, "Abri um "), (True, "pull request, "), (False, "depois o "),
+                                (True, "merge.")])
+        self.assertEqual("".join(piece for _, piece in runs), "Abri um pull request, depois o merge.")
+
+    def test_mixed_g2p_joins_each_language_and_drops_the_stand_in(self):
+        portuguese = lambda text: (" ".join(f"pt:{w}" for w in text.split()), None)
+        g2p = tts.MixedG2P(portuguese)
+        g2p.english = lambda text: (" ".join(f"en:{w}" for w in text.split()), None)
+        # "com o" runs into an English word, so it is read with a stand-in that is then dropped.
+        tts.MixedG2P.STAND_IN = "kasa"
+        try:
+            self.assertEqual(g2p("com o deploy."), ("pt:com pt:o en:deploy.", None))
+        finally:
+            tts.MixedG2P.STAND_IN = "casa"
+        self.assertEqual(g2p("tudo certo."), ("pt:tudo pt:certo.", None))
 
 if __name__=='__main__':
     unittest.main()
